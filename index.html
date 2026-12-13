@@ -160,10 +160,21 @@
   .file-name b{color:var(--text);}
   .map-box{background:var(--surface-2);border:1px solid var(--line);border-radius:11px;padding:14px 16px;margin:0 0 12px;}
   .map-box p{margin:0 0 10px;font-size:12.5px;color:var(--muted);}
-  .map-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;}
+  .map-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;}
   .map-grid select{width:100%;}
   .map-box .panel-actions{margin-top:12px;justify-content:flex-start;}
   @media (max-width:600px){ .map-grid{grid-template-columns:1fr;} }
+
+  /* ───────── niche breakdown ───────── */
+  .niche-table{width:100%;border-collapse:collapse;margin-top:16px;font-size:12.5px;}
+  .niche-table th{text-align:left;font-family:var(--font-mono);font-size:9.5px;font-weight:500;text-transform:uppercase;
+    letter-spacing:.1em;color:var(--faint);padding:6px 8px;border-bottom:1px solid var(--line);}
+  .niche-table td{padding:6px 8px;border-bottom:1px solid var(--line);}
+  .niche-table tr:last-child td{border-bottom:none;}
+  .niche-table .n{text-align:right;font-family:var(--font-mono);white-space:nowrap;}
+  .niche-table tr.on td{background:var(--surface-2);}
+  .niche-table button{font-size:12.5px;font-weight:500;color:var(--text);text-align:left;padding:0;}
+  .niche-table button:hover{text-decoration:underline;}
 
   /* ───────── toolbar + tabs ───────── */
   .toolbar{display:flex;gap:10px;align-items:center;margin-bottom:14px;flex-wrap:wrap;}
@@ -354,11 +365,53 @@ const STAGE = {
 };
 const STAGE_COLOR = { sent:'#0C6E4B', batch:'#9E650B', dead:'#C9746C', graveyard:'#B23A32', queue:'#D8CCBB' };
 
+// The 27 niches, biggest first. The key is what's stored; the name is what people see.
+// Keep this list the same in Relay and The Ledger.
+const NICHES = [
+  ['restaurants-cafes-bars',      'Restaurants, Cafés & Bars'],
+  ['shopping-retail',             'General Shopping & Retail'],
+  ['education-coaching',          'Education & Coaching'],
+  ['fashion-jewellery-footwear',  'Fashion, Jewellery & Footwear'],
+  ['clinics-healthcare',          'Clinics & Healthcare'],
+  ['professional-services',       'Professional & Business Services'],
+  ['beauty-salon-wellness',       'Beauty, Salon & Wellness'],
+  ['hotels-stays',                'Hotels & Stays'],
+  ['automotive',                  'Automotive'],
+  ['real-estate-construction',    'Real Estate & Construction'],
+  ['electronics-mobile',          'Electronics & Mobile'],
+  ['hardware-home-furniture',     'Hardware, Home & Furniture'],
+  ['home-services-repairs',       'Home Services & Repairs'],
+  ['gyms-fitness',                'Gyms & Fitness'],
+  ['manufacturing-wholesale',     'Manufacturing & Wholesale'],
+  ['events-weddings-photography', 'Events, Weddings & Photography'],
+  ['food-grocery',                'Food & Grocery Stores'],
+  ['travel-transport',            'Travel & Transport'],
+  ['printing-media-advertising',  'Printing, Media & Advertising'],
+  ['pharmacies',                  'Pharmacies'],
+  ['finance-insurance-legal',     'Finance, Insurance & Legal'],
+  ['entertainment-leisure',       'Entertainment & Leisure'],
+  ['community-other',             'Community, Civic & Other'],
+  ['agriculture-farming',         'Agriculture & Farming'],
+  ['pets-vets',                   'Pets & Vets'],
+  ['astrology-spiritual',         'Astrology & Spiritual'],
+  ['uncategorised',               'Uncategorised']
+];
+const NICHE_NAME = Object.fromEntries(NICHES);
+const nicheName = k => NICHE_NAME[k] || k || 'No niche';
+// A niche as written in a file — its name or its key — turned into its key.
+// Anything that isn't one of the 27 goes to Uncategorised.
+const NICHE_KEY = {};
+NICHES.forEach(([k, n]) => { NICHE_KEY[k] = k; NICHE_KEY[n.toLowerCase()] = k; });
+const nicheFrom = s => { const t = String(s || '').trim().toLowerCase(); return t ? (NICHE_KEY[t] || 'uncategorised') : ''; };
+const nicheOptions = sel => NICHES.map(([k, n]) => `<option value="${k}" ${k === sel ? 'selected' : ''}>${esc(n)}</option>`).join('');
+
 /* ══════════════════════════════════════════════════════════════
    STATE
    ══════════════════════════════════════════════════════════════ */
 let FB = null, db = null, me = null;
 let states = [], statesReady = false, statesUnsub = null;
+let lines = [], linesReady = false, linesUnsub = null;   // one per state + niche
+const allReady = () => statesReady && linesReady;
 let NAMES = {}, namesUnsub = null;
 let view = 'states';
 let board = null;   // the open state's page
@@ -372,7 +425,9 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const digits = s => String(s || '').replace(/\D/g, '');
 const ms = v => !v ? 0 : typeof v === 'number' ? v : v.toMillis ? v.toMillis() : 0;
-const bizId = (sid, n) => `${sid}_${String(n).padStart(6, '0')}`;
+// One line per state and niche: lines/{state}__{niche}. Businesses are numbered within their line.
+const lineId = (sid, niche) => `${sid}__${niche}`;
+const bizId = (lid, n) => `${lid}_${String(n).padStart(6, '0')}`;
 const slug = s => s.trim().toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '')
   .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'state';
 const idToEmail = id => id.trim().toLowerCase() + ID_DOMAIN;
@@ -424,12 +479,19 @@ const skeletonCards = n => Array.from({length:n}).map((_, i) => `
   <div class="city-card" style="cursor:default"><span class="sk" style="width:${55 + i * 10}%;height:17px;margin-bottom:14px"></span>
   <span class="sk" style="width:100%;height:5px;margin-bottom:9px"></span><span class="sk" style="width:70%;height:10px"></span></div>`).join('');
 
-// How far along a state's line is, straight from its counter doc.
-function lineNums(st){
-  const next = st.next || 1, total = st.total || 0;
-  const removedAhead = (st.skip || []).filter(x => x >= next).length;
+// How far along one niche's line is, straight from its counter doc.
+function lineCount(l){
+  const next = l.next || 1, total = l.total || 0;
+  const removedAhead = (l.skip || []).filter(x => x >= next).length;
   const out = next - 1;
   return { total, out, waiting: Math.max(0, total - out - removedAhead), next };
+}
+const linesOf = sid => lines.filter(l => l.state === sid);
+// A state's figures are the sum of its niche lines.
+function lineNums(st){
+  return linesOf(st.id).reduce((a, l) => {
+    const n = lineCount(l); a.total += n.total; a.out += n.out; a.waiting += n.waiting; return a;
+  }, { total:0, out:0, waiting:0 });
 }
 
 async function countWhere(...filters){
@@ -442,7 +504,15 @@ async function countWhere(...filters){
    "Name, phone, address" or tab-separated spreadsheet rows.
    ══════════════════════════════════════════════════════════════ */
 const PHONE_RE = /(\+?\d[\d\s\-().]{7,}\d)/;
+// A CSV's niche column comes through as "#niche:<key>" at the end of the line.
 function parseLine(line){
+  let niche = '';
+  line = line.replace(/\t?\s*#niche:([a-z0-9-]+)\s*$/i, (m, k) => { niche = nicheFrom(k); return ''; });
+  const p = splitLine(line);
+  p.niche = niche;
+  return p;
+}
+function splitLine(line){
   if(line.includes('\t')){
     const cols = line.split('\t').map(s => s.trim()).filter(Boolean);
     const pi = cols.findIndex((c, i) => i > 0 && PHONE_RE.test(c) && digits(c).length >= 10);
@@ -459,18 +529,21 @@ function parseLine(line){
   }
   return { name: line.trim(), phone: '', address: '' };
 }
-function analyzePaste(text){
-  const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
-  const seen = new Set(), ok = [], bad = [], repeats = [];
-  lines.forEach(line => {
+// fallback = the niche picked in the upload panel, for lines that don't carry their own.
+function analyzePaste(text, fallback){
+  const rows = text.split('\n').map(l => l.trim()).filter(Boolean);
+  const seen = new Set(), ok = [], bad = [], repeats = [], noNiche = [];
+  rows.forEach(line => {
     const p = parseLine(line);
     const d = normPhone(p.phone);
     if(!p.name || !d){ bad.push(line); return; }
     if(seen.has(d)){ repeats.push(line); return; }
     seen.add(d);
-    ok.push({ name: p.name, phone: fmtPhone(d), phoneDigits: d, address: p.address });
+    const niche = p.niche || fallback || '';
+    if(!niche){ noNiche.push(line); return; }
+    ok.push({ name: p.name, phone: fmtPhone(d), phoneDigits: d, address: p.address, niche });
   });
-  return { ok, bad, repeats };
+  return { ok, bad, repeats, noNiche };
 }
 
 /* ══════════════════════════════════════════════════════════════
@@ -537,6 +610,11 @@ function start(){
     statesReady = true;
     refreshOnStates();
   }, e => { console.error('states', e); toast('Couldn’t load states. Have the Firestore rules been published?'); });
+  linesUnsub = FB.onSnapshot(FB.collection(db, 'lines'), snap => {
+    lines = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    linesReady = true;
+    refreshOnStates();
+  }, e => { console.error('lines', e); toast('Couldn’t load the niche lines. Have the new Firestore rules been published?'); });
   namesUnsub = FB.onSnapshot(FB.collection(db, 'names'), snap => {
     const m = {};
     snap.docs.forEach(d => { const v = d.data(); if(v && v.name) m[d.id.toUpperCase()] = v.name; });
@@ -549,6 +627,8 @@ function start(){
 function stopAll(){
   if(statesUnsub){ statesUnsub(); statesUnsub = null; }
   if(namesUnsub){ namesUnsub(); namesUnsub = null; }
+  if(linesUnsub){ linesUnsub(); linesUnsub = null; }
+  lines = []; linesReady = false;
   states = []; statesReady = false; NAMES = {}; board = null; grave = null; graveTotal = null;
 }
 
@@ -624,7 +704,7 @@ function stateCard(st){
   return `<button class="city-card" data-sid="${esc(st.id)}">
     <div class="city-name">${esc(st.name)}</div>
     <div class="mini-track"><i style="width:${pct}%;background:var(--text)"></i></div>
-    <div class="city-stats">${n.waiting.toLocaleString()} waiting · ${n.out.toLocaleString()} handed out · ${n.total.toLocaleString()} total</div>
+    <div class="city-stats">${n.waiting.toLocaleString()} waiting · ${n.out.toLocaleString()} handed out · ${n.total.toLocaleString()} total · ${plural(linesOf(st.id).length, 'niche')}</div>
   </button>`;
 }
 
@@ -637,16 +717,16 @@ function renderStates(){
       <div class="page-head-text">
         <p class="eyebrow">The Ledger</p>
         <h1>Your states</h1>
-        <p class="tagline">Upload businesses into a state. Fieldworkers given that state pull them out ${50} at a time, in order.</p>
+        <p class="tagline">Upload businesses into a state, sorted by niche. Fieldworkers given that state pick a niche and pull them out ${50} at a time, in order.</p>
       </div>
       <div class="nameplate">
-        <div class="stat"><b>${statesReady ? sum.total.toLocaleString() : '–'}</b><small>Uploaded</small></div>
-        <div class="stat"><b>${statesReady ? sum.waiting.toLocaleString() : '–'}</b><small>Waiting</small></div>
-        <div class="stat"><b>${statesReady ? sum.out.toLocaleString() : '–'}</b><small>Handed out</small></div>
+        <div class="stat"><b>${allReady() ? sum.total.toLocaleString() : '–'}</b><small>Uploaded</small></div>
+        <div class="stat"><b>${allReady() ? sum.waiting.toLocaleString() : '–'}</b><small>Waiting</small></div>
+        <div class="stat"><b>${allReady() ? sum.out.toLocaleString() : '–'}</b><small>Handed out</small></div>
         <div class="stat"><b id="graveCount">${graveTotal === null ? '–' : graveTotal.toLocaleString()}</b><small>Dead leads</small></div>
       </div>
     </div>
-    ${!statesReady ? `<div class="city-grid">${skeletonCards(3)}</div>`
+    ${!allReady() ? `<div class="city-grid">${skeletonCards(3)}</div>`
       : states.length ? `<div class="city-grid">${states.map(stateCard).join('')}</div>`
       : `<div class="empty" style="margin-bottom:14px"><div class="dot"></div><b>No states yet</b>Add your first state, then upload its businesses.</div>`}
     <button class="add-city-card" id="addState">+ Add a state</button>
@@ -674,7 +754,7 @@ function openAddState(){
     try{
       const ref = FB.doc(db, 'states', id);
       const snap = await FB.getDoc(ref);
-      if(!snap.exists()) await FB.setDoc(ref, { name, next: 1, total: 0, skip: [], createdAt: FB.serverTimestamp() });
+      if(!snap.exists()) await FB.setDoc(ref, { name, createdAt: FB.serverTimestamp() });
       closeModal();
       location.hash = '#/state/' + encodeURIComponent(id);
     }catch(e){
@@ -697,7 +777,7 @@ const BOARD_TABS = [['queue', 'Waiting'], ['batch', 'With fieldworkers'], ['sent
 function openState(sid){
   view = 'state';
   if(!board || board.sid !== sid){
-    board = { sid, tab:'queue', rows:[], cursor:null, more:false, loading:false, counts:{}, term:'', found:null, uploading:false };
+    board = { sid, niche:'', tab:'queue', rows:[], cursor:null, more:false, loading:false, counts:{}, term:'', found:null, uploading:false };
   }
   renderBoardShell();
   loadCounts();
@@ -725,7 +805,10 @@ function renderBoardShell(){
       <p class="hint">One business per line: <b>name, phone, address</b>. Rows copied straight from a spreadsheet work too.
         Lines without a name or a phone number are skipped. 10-digit numbers get <code>+91</code> added.
         Numbers already anywhere in the Ledger are skipped.<br>
-        <code>Sharma Dhaba, 98765 43210, MG Road, Lucknow</code></p>
+        <code>Sharma Dhaba, 98765 43210, MG Road, Lucknow</code><br>
+        A CSV with a <b>niche</b> column puts each row in its own niche. Everything else goes in the niche you pick here.</p>
+      <div class="field"><label class="lab" for="bNiche">Niche</label>
+        <select id="bNiche"><option value="">Choose a niche…</option>${nicheOptions('')}</select></div>
       <div class="file-row">
         <button class="btn ghost sm" id="bFileBtn">Choose CSV file</button>
         <span class="file-name" id="bFileName">or paste your list below</span>
@@ -741,6 +824,7 @@ function renderBoardShell(){
     </div>
 
     <div class="toolbar">
+      <select id="bNicheFilter" aria-label="Show one niche"></select>
       <div class="search-wrap"><input type="text" id="bSearch" placeholder="Search names in this list, or type a full phone number to find it anywhere"></div>
     </div>
     <div class="pills" id="bTabs"></div>
@@ -749,6 +833,8 @@ function renderBoardShell(){
   $('bUpBtn').onclick = () => { $('bUpload').classList.toggle('hidden'); if(!$('bUpload').classList.contains('hidden')) $('bPaste').focus(); };
   $('bUpCancel').onclick = () => $('bUpload').classList.add('hidden');
   $('bPaste').addEventListener('input', paintPasteInfo);
+  $('bNiche').onchange = paintPasteInfo;
+  $('bNicheFilter').onchange = e => setBoardNiche(e.target.value);
   $('bUpGo').onclick = doUpload;
   $('bFileBtn').onclick = () => $('bFile').click();
   $('bFile').onchange = onCsvFile;
@@ -769,13 +855,17 @@ function paintBoardHead(){
     $('bProgress').innerHTML = `<span class="sk" style="width:40%;height:22px"></span>`;
     return;
   }
-  const n = lineNums(st);
+  const all = lineNums(st);
+  const mine = NICHES.map(([k]) => linesOf(st.id).find(l => l.niche === k)).filter(Boolean);
+  const pick = board.niche ? mine.find(l => l.niche === board.niche) : null;
+  const n = pick ? lineCount(pick) : all;
   $('crumbState').textContent = st.name;
   $('bTitle').textContent = st.name;
   $('bUpName').textContent = st.name;
-  $('bLine').innerHTML = n.total
-    ? `Number <b>#${n.next}</b> is next in line. ${n.waiting.toLocaleString()} waiting to be handed out.`
+  $('bLine').innerHTML = all.total
+    ? `${all.waiting.toLocaleString()} waiting to be handed out, across ${plural(mine.length, 'niche')}.`
     : `Empty so far. Upload businesses to start the line.${' '}<button class="link-btn del" id="bDelState">Remove this state</button>`;
+  paintNicheFilter(mine);
   const del = $('bDelState');
   if(del) del.onclick = async () => {
     if(!confirm(`Remove ${st.name}? It has no businesses, so nothing is lost.`)) return;
@@ -791,18 +881,46 @@ function paintBoardHead(){
   const legend = parts.map(k => c[k] === undefined ? '' :
     `<span class="legend-item"><i style="background:${STAGE_COLOR[k]}"></i>${k === 'graveyard' ? 'Dead leads (yours)' : STAGE[k]} <b>${c[k].toLocaleString()}</b></span>`).join('')
     + `<span class="legend-item"><i style="background:${STAGE_COLOR.queue}"></i>Waiting <b>${n.waiting.toLocaleString()}</b></span>`;
+  const table = mine.length ? `<table class="niche-table">
+      <thead><tr><th>Niche</th><th class="n">Waiting</th><th class="n">Handed out</th><th class="n">Total</th></tr></thead>
+      <tbody>${mine.map(l => { const c = lineCount(l); return `<tr class="${l.niche === board.niche ? 'on' : ''}">
+        <td><button data-niche="${esc(l.niche)}">${esc(nicheName(l.niche))}</button></td>
+        <td class="n">${c.waiting.toLocaleString()}</td><td class="n">${c.out.toLocaleString()}</td><td class="n">${c.total.toLocaleString()}</td></tr>`; }).join('')}
+      </tbody></table>` : '';
   $('bProgress').innerHTML = `
-    <div class="progress-head"><div class="progress-figure"><b>${n.out.toLocaleString()}</b><span>handed out of <i>${n.total.toLocaleString()}</i></span></div></div>
+    <div class="progress-head"><div class="progress-figure"><b>${n.out.toLocaleString()}</b><span>handed out of <i>${n.total.toLocaleString()}</i>${pick ? ` in ${esc(nicheName(pick.niche))}` : ''}</span></div></div>
     <div class="progress-track">${bars}</div>
-    <div class="progress-legend">${legend}</div>`;
+    <div class="progress-legend">${legend}</div>
+    ${table}`;
+  $('bProgress').querySelectorAll('[data-niche]').forEach(b => b.onclick = () =>
+    setBoardNiche(board.niche === b.dataset.niche ? '' : b.dataset.niche));
+}
+
+function paintNicheFilter(mine){
+  const sel = $('bNicheFilter');
+  if(!sel) return;
+  const html = `<option value="">All niches</option>` + mine.map(l =>
+    `<option value="${esc(l.niche)}" ${l.niche === board.niche ? 'selected' : ''}>${esc(nicheName(l.niche))}</option>`).join('');
+  if(sel.innerHTML !== html) sel.innerHTML = html;
+  sel.value = board.niche;
+}
+
+// Show one niche (or all of them): the figures, the tabs and the list follow.
+function setBoardNiche(niche){
+  board.niche = niche || '';
+  board.found = null; board.counts = {};
+  paintBoardHead(); paintTabs();
+  loadCounts();
+  loadRows(true);
 }
 
 async function loadCounts(){
-  const sid = board.sid;
+  const sid = board.sid, niche = board.niche;
   try{
     const keys = ['queue', 'batch', 'sent', 'dead', 'graveyard'];
-    const vals = await Promise.all(keys.map(k => countWhere(FB.where('state', '==', sid), FB.where('stage', '==', k))));
-    if(!board || board.sid !== sid) return;
+    const base = [FB.where('state', '==', sid)].concat(niche ? [FB.where('niche', '==', niche)] : []);
+    const vals = await Promise.all(keys.map(k => countWhere(...base, FB.where('stage', '==', k))));
+    if(!board || board.sid !== sid || board.niche !== niche) return;
     keys.forEach((k, i) => board.counts[k] = vals[i]);
     paintTabs();
     paintBoardHead();
@@ -824,15 +942,16 @@ function paintTabs(){
 }
 
 async function loadRows(reset){
-  const sid = board.sid, tab = board.tab;
+  const sid = board.sid, tab = board.tab, niche = board.niche;
   if(reset){ board.rows = []; board.cursor = null; board.more = false; }
   board.loading = true; paintRows();
   try{
     const parts = [FB.where('state', '==', sid), FB.where('stage', '==', tab)];
+    if(niche) parts.push(FB.where('niche', '==', niche));
     if(board.cursor) parts.push(FB.startAfter(board.cursor));
     parts.push(FB.limit(PAGE));
     const snap = await FB.getDocs(FB.query(FB.collection(db, 'biz'), ...parts));
-    if(!board || board.sid !== sid || board.tab !== tab) return;
+    if(!board || board.sid !== sid || board.tab !== tab || board.niche !== niche) return;
     board.rows = board.rows.concat(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     if(snap.docs.length) board.cursor = snap.docs[snap.docs.length - 1];
     board.more = snap.docs.length === PAGE;
@@ -866,6 +985,7 @@ function bizRow(b, opts = {}){
     if(b.deadBy) meta.push(`<span class="tag red">Dead by ${esc(b.deadBy)}</span>`);
     sub = [sub, `back with you ${ago(b.graveyardAt)}`].filter(Boolean).join(' · ');
   }
+  if(b.niche && !(board && board.niche && view === 'state')) meta.unshift(`<span class="tag">${esc(nicheName(b.niche))}</span>`);
   if((b.rounds || 1) > 1) meta.push(`<span class="tag">Round ${b.rounds}</span>`);
   if(opts.anyState && b.stage !== 'graveyard') meta.unshift(`<span class="tag">${esc(stateName(b.state))}</span>`);
 
@@ -985,8 +1105,9 @@ async function removeQueued(id){
   if(!confirm(`Remove ${b.name} (#${b.n}) from the line? This can’t be undone.`)) return;
   try{
     await FB.runTransaction(db, async tx => {
-      const sRef = FB.doc(db, 'states', b.state);
+      const sRef = FB.doc(db, 'lines', b.line);
       const s = await tx.get(sRef);
+      if(!s.exists()) throw new Error('moved');
       const bRef = FB.doc(db, 'biz', b.id);
       const cur = await tx.get(bRef);
       if(!cur.exists() || cur.data().stage !== 'queue') throw new Error('moved');
@@ -1051,11 +1172,15 @@ function detectColumns(rows){
   const width = Math.max(...rows.slice(0, 50).map(r => r.length));
   const sample = rows.slice(1, 51);
   const hasHeader = !head.some(looksPhone) && head.some(h => COL_NAME.test(h) || COL_PHONE.test(h));
-  let name = -1, phone = -1, addr = [];
+  let name = -1, phone = -1, addr = [], niche = -1;
   if(hasHeader){
+    niche = head.findIndex(h => /niche/i.test(h));
     phone = head.findIndex(h => COL_PHONE.test(h) && !/name/i.test(h));
-    name = head.findIndex((h, i) => i !== phone && COL_NAME.test(h) && !COL_PHONE.test(h) && !COL_ADDR.test(h));
-    addr = head.map((h, i) => i).filter(i => i !== name && i !== phone && COL_ADDR.test(head[i]));
+    name = head.findIndex((h, i) => i !== phone && i !== niche && COL_NAME.test(h) && !COL_PHONE.test(h) && !COL_ADDR.test(h));
+    // a column called just "Address" already holds the full address — use it alone
+    const full = head.findIndex(h => /^\s*(full\s+)?address\s*$/i.test(h));
+    addr = full >= 0 ? [full]
+      : head.map((h, i) => i).filter(i => i !== name && i !== phone && i !== niche && COL_ADDR.test(head[i]) && !/approx/i.test(head[i]));
   }
   const body = hasHeader ? sample : rows.slice(0, 50);
   if(phone < 0){
@@ -1071,7 +1196,7 @@ function detectColumns(rows){
     name = [...Array(width).keys()].find(c => c !== phone && body.some(r => (r[c] || '').trim())) ?? -1;
     addr = [...Array(width).keys()].filter(c => c !== phone && c !== name);
   }
-  return { hasHeader, name, phone, addr, width, head };
+  return { hasHeader, name, phone, addr, niche, width, head };
 }
 
 function csvToLines(rows, map){
@@ -1080,7 +1205,8 @@ function csvToLines(rows, map){
     const name = (r[map.name] || '').replace(/\t/g, ' ');
     const phone = (r[map.phone] || '').replace(/\t/g, ' ');
     const address = map.addr.map(i => r[i]).filter(Boolean).join(', ').replace(/\t/g, ' ');
-    return [name, phone, address].join('\t');
+    const nk = map.niche >= 0 ? nicheFrom(r[map.niche]) : '';
+    return [name, phone, address].join('\t') + (nk ? '\t#niche:' + nk : '');
   }).join('\n');
 }
 
@@ -1108,7 +1234,8 @@ function applyCsv(map){
   $('bPaste').value = csvToLines(csvRows, map);
   const label = i => map.hasHeader ? `“${map.head[i] || 'column ' + (i + 1)}”` : `column ${i + 1}`;
   $('bMap').innerHTML = `<div class="map-box"><p>Using ${label(map.name)} for the name, ${label(map.phone)} for the phone`
-    + (map.addr.length ? `, and ${map.addr.map(label).join(' + ')} for the address` : ', no address')
+    + (map.addr.length ? `, ${map.addr.map(label).join(' + ')} for the address` : ', no address')
+    + (map.niche >= 0 ? `, and ${label(map.niche)} for the niche` : ', and no niche column, so pick the niche below')
     + `. <button class="link-btn" id="bMapFix">Change columns</button></p></div>`;
   $('bMapFix').onclick = () => showMapper(map);
   paintPasteInfo();
@@ -1127,29 +1254,36 @@ function showMapper(map){
       <div><label class="lab" for="mapName">Name</label><select id="mapName">${opts(map.name, false)}</select></div>
       <div><label class="lab" for="mapPhone">Phone</label><select id="mapPhone">${opts(map.phone, false)}</select></div>
       <div><label class="lab" for="mapAddr">Address</label><select id="mapAddr">${opts(map.addr[0] ?? -1, true)}</select></div>
+      <div><label class="lab" for="mapNiche">Niche</label><select id="mapNiche">${opts(map.niche ?? -1, true)}</select></div>
     </div>
     <label class="lab" style="margin-top:10px;font-weight:500"><input type="checkbox" id="mapHead" ${map.hasHeader ? 'checked' : ''}> First row is column titles</label>
     <div class="panel-actions"><button class="btn primary sm" id="mapGo">Use these columns</button></div>
   </div>`;
   $('mapGo').onclick = () => {
-    const name = +$('mapName').value, phone = +$('mapPhone').value, a = +$('mapAddr').value;
+    const name = +$('mapName').value, phone = +$('mapPhone').value, a = +$('mapAddr').value, nc = +$('mapNiche').value;
     if(name === phone){ toast('Name and phone must be different columns.'); return; }
     const addr = a >= 0 && a !== name && a !== phone
       ? (map.addr.includes(a) ? map.addr.filter(i => i !== name && i !== phone) : [a]) : [];
-    applyCsv({ ...map, name, phone, addr, hasHeader: $('mapHead').checked });
+    applyCsv({ ...map, name, phone, addr, niche: nc >= 0 && nc !== name && nc !== phone ? nc : -1, hasHeader: $('mapHead').checked });
   };
 }
 
 /* ── upload ── */
 function paintPasteInfo(){
   const el = $('bInfo');
-  const { ok, bad, repeats } = analyzePaste($('bPaste').value);
-  if(!ok.length && !bad.length){ el.className = 'info'; el.textContent = 'Nothing pasted yet.'; return; }
+  const { ok, bad, repeats, noNiche } = analyzePaste($('bPaste').value, $('bNiche').value);
+  if(!ok.length && !bad.length && !noNiche.length){ el.className = 'info'; el.textContent = 'Nothing pasted yet.'; return; }
   const bits = [`<b>${ok.length.toLocaleString()}</b> ready to add`];
+  if(noNiche.length) bits.push(`<b>${noNiche.length.toLocaleString()}</b> have no niche yet. Choose one above`);
   if(bad.length) bits.push(`${bad.length.toLocaleString()} skipped (no name or phone)`);
   if(repeats.length) bits.push(`${repeats.length.toLocaleString()} repeated in your paste`);
   let txt = bits.join(' · ') + '.';
-  if(ok.length > UPLOAD_CAP){
+  const kinds = new Set(ok.map(x => x.niche));
+  if(kinds.size === 1) txt += ` All in ${esc(nicheName([...kinds][0]))}.`;
+  else if(kinds.size > 1) txt += ` Spread over ${kinds.size} niches.`;
+  if(noNiche.length){
+    el.className = 'info warn';
+  }else if(ok.length > UPLOAD_CAP){
     txt += ` Only the first ${UPLOAD_CAP.toLocaleString()} go in today, to stay inside Firebase’s free 20,000 writes a day. The rest stay in the box for tomorrow.`;
     el.className = 'info warn';
   }else el.className = 'info';
@@ -1159,7 +1293,8 @@ function paintPasteInfo(){
 async function doUpload(){
   if(board.uploading) return;
   const sid = board.sid;
-  const { ok } = analyzePaste($('bPaste').value);
+  const { ok, noNiche } = analyzePaste($('bPaste').value, $('bNiche').value);
+  if(noNiche.length){ toast(`${plural(noNiche.length, 'line has', 'lines have')} no niche. Choose a niche first.`); $('bNiche').focus(); return; }
   if(!ok.length){ toast('Nothing to add — every line needs a name and a phone number.'); return; }
   const items = ok.slice(0, UPLOAD_CAP), later = ok.slice(UPLOAD_CAP);
   const info = $('bInfo'), btn = $('bUpGo');
@@ -1175,33 +1310,41 @@ async function doUpload(){
     }
     const fresh = items.filter(x => !existing.has(x.phoneDigits));
 
-    // 2. Number them onto the end of this state's line.
+    // 2. Number them onto the end of their niche's line in this state.
+    //    A niche's line is made the first time something is uploaded into it.
+    const byNiche = {};
+    fresh.forEach(it => (byNiche[it.niche] = byNiche[it.niche] || []).push(it));
     let saved = 0;
-    for(let i = 0; i < fresh.length; i += WRITE_CHUNK){
-      const chunk = fresh.slice(i, i + WRITE_CHUNK);
-      await FB.runTransaction(db, async tx => {
-        const sRef = FB.doc(db, 'states', sid);
-        const s = await tx.get(sRef);
-        if(!s.exists()) throw new Error('nostate');
-        let total = s.data().total || 0;
-        chunk.forEach(it => {
-          total++;
-          tx.set(FB.doc(db, 'biz', bizId(sid, total)), {
-            state: sid, n: total,
-            name: it.name, phone: it.phone, phoneDigits: it.phoneDigits, address: it.address,
-            stage: 'queue', assignedTo: null, tries: 0, rounds: 1,
-            addedAt: FB.serverTimestamp(),
-            history: [{ at: Date.now(), by: me.id, act: 'uploaded' }]
+    for(const [niche, list] of Object.entries(byNiche)){
+      const lid = lineId(sid, niche);
+      for(let i = 0; i < list.length; i += WRITE_CHUNK){
+        const chunk = list.slice(i, i + WRITE_CHUNK);
+        await FB.runTransaction(db, async tx => {
+          const stRef = FB.doc(db, 'states', sid), lRef = FB.doc(db, 'lines', lid);
+          const st = await tx.get(stRef);
+          if(!st.exists()) throw new Error('nostate');
+          const l = await tx.get(lRef);
+          let total = l.exists() ? (l.data().total || 0) : 0;
+          chunk.forEach(it => {
+            total++;
+            tx.set(FB.doc(db, 'biz', bizId(lid, total)), {
+              state: sid, niche, line: lid, n: total,
+              name: it.name, phone: it.phone, phoneDigits: it.phoneDigits, address: it.address,
+              stage: 'queue', assignedTo: null, tries: 0, rounds: 1,
+              addedAt: FB.serverTimestamp(),
+              history: [{ at: Date.now(), by: me.id, act: 'uploaded' }]
+            });
           });
+          if(l.exists()) tx.update(lRef, { total });
+          else tx.set(lRef, { state: sid, niche, next: 1, total, skip: [], createdAt: FB.serverTimestamp() });
         });
-        tx.update(sRef, { total });
-      });
-      saved += chunk.length;
-      info.textContent = `Saving… ${saved.toLocaleString()} of ${fresh.length.toLocaleString()}`;
+        saved += chunk.length;
+        info.textContent = `Saving… ${saved.toLocaleString()} of ${fresh.length.toLocaleString()}`;
+      }
     }
 
-    // 3. Whatever didn't fit today stays in the box.
-    $('bPaste').value = later.map(x => [x.name, x.phone, x.address].filter(Boolean).join(', ')).join('\n');
+    // 3. Whatever didn't fit today stays in the box, still carrying its niche.
+    $('bPaste').value = later.map(x => [x.name, x.phone, x.address].join('\t') + '\t#niche:' + x.niche).join('\n');
     const skipped = items.length - fresh.length;
     info.className = 'info';
     info.innerHTML = `<b>Added ${saved.toLocaleString()}</b> to the line.`
@@ -1331,22 +1474,24 @@ async function putBack(ids){
   if(!items.length || g.busy) return;
   if(!confirm(`Put ${plural(items.length, 'business', 'businesses')} back at the end of ${items.length === 1 ? 'its state’s line' : 'their states’ lines'}?`)) return;
   g.busy = true; paintGrave();
-  const byState = {};
-  items.forEach(b => (byState[b.state] = byState[b.state] || []).push(b));
+  const byLine = {};
+  items.forEach(b => { const k = b.line || lineId(b.state, b.niche || 'uncategorised'); (byLine[k] = byLine[k] || []).push(b); });
   let done = 0;
   try{
-    for(const [sid, list] of Object.entries(byState)){
+    for(const [lid, list] of Object.entries(byLine)){
+      const sid = list[0].state, niche = list[0].niche || 'uncategorised';
       for(let i = 0; i < list.length; i += 200){
         const chunk = list.slice(i, i + 200);
         await FB.runTransaction(db, async tx => {
-          const sRef = FB.doc(db, 'states', sid);
+          const stRef = FB.doc(db, 'states', sid), sRef = FB.doc(db, 'lines', lid);
+          const st = await tx.get(stRef);
+          if(!st.exists()) throw new Error('nostate');
           const s = await tx.get(sRef);
-          if(!s.exists()) throw new Error('nostate');
-          let total = s.data().total || 0;
+          let total = s.exists() ? (s.data().total || 0) : 0;
           chunk.forEach(b => {
             total++;
-            tx.set(FB.doc(db, 'biz', bizId(sid, total)), {
-              state: sid, n: total,
+            tx.set(FB.doc(db, 'biz', bizId(lid, total)), {
+              state: sid, niche, line: lid, n: total,
               name: b.name, phone: b.phone, phoneDigits: b.phoneDigits, address: b.address || '',
               stage: 'queue', assignedTo: null, tries: 0, rounds: (b.rounds || 1) + 1,
               lastDeadBy: b.deadBy || null,
@@ -1355,7 +1500,8 @@ async function putBack(ids){
             });
             tx.delete(FB.doc(db, 'biz', b.id));
           });
-          tx.update(sRef, { total });
+          if(s.exists()) tx.update(sRef, { total });
+          else tx.set(sRef, { state: sid, niche, next: 1, total, skip: [], createdAt: FB.serverTimestamp() });
         });
         done += chunk.length;
       }
@@ -1377,20 +1523,21 @@ async function putBack(ids){
 function csvField(v){ return '"' + String(v ?? '').replace(/"/g, '""') + '"'; }
 async function backup(sid){
   const expected = sid
-    ? ((states.find(s => s.id === sid) || {}).total || 0)
-    : states.reduce((a, s) => a + (s.total || 0), 0);
+    ? lineNums({ id: sid }).total
+    : states.reduce((a, s) => a + lineNums(s).total, 0);
   if(expected > 2000 && !confirm(`This reads about ${expected.toLocaleString()} businesses (Firebase gives 50,000 free reads a day). Continue?`)) return;
   toast('Preparing the CSV…');
   try{
     const q = sid ? FB.query(FB.collection(db, 'biz'), FB.where('state', '==', sid)) : FB.collection(db, 'biz');
     const snap = await FB.getDocs(q);
-    const rows = snap.docs.map(d => d.data()).sort((a, b) => stateName(a.state).localeCompare(stateName(b.state)) || a.n - b.n);
-    const head = ['State', 'Number', 'Name', 'Phone', 'Address', 'Where it is', 'Fieldworker', 'No-answer tries', 'Round'];
-    const lines = [head.map(csvField).join(',')].concat(rows.map(b => [
-      stateName(b.state), b.n, b.name, b.phone, b.address || '', STAGE[b.stage] || b.stage,
+    const rows = snap.docs.map(d => d.data()).sort((a, b) => stateName(a.state).localeCompare(stateName(b.state))
+      || nicheName(a.niche).localeCompare(nicheName(b.niche)) || a.n - b.n);
+    const head = ['State', 'Niche', 'Number', 'Name', 'Phone', 'Address', 'Where it is', 'Fieldworker', 'No-answer tries', 'Round'];
+    const out = [head.map(csvField).join(',')].concat(rows.map(b => [
+      stateName(b.state), nicheName(b.niche), b.n, b.name, b.phone, b.address || '', STAGE[b.stage] || b.stage,
       b.assignedTo || b.sentBy || b.deadBy || '', b.tries || 0, b.rounds || 1
     ].map(csvField).join(',')));
-    const blob = new Blob(['﻿' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+    const blob = new Blob(['﻿' + out.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = `Ledger ${sid ? stateName(sid) : 'full backup'} ${new Date().toISOString().slice(0, 10)}.csv`;
