@@ -348,6 +348,7 @@ const DEAD_DAYS    = 30;     // dead leads stay with the employee this long
 const PAGE         = 100;    // rows loaded at a time
 const UPLOAD_CAP   = 5000;   // per upload — keeps a day inside the free 20,000 writes
 const WRITE_CHUNK  = 400;    // Firestore allows 500 writes per transaction
+const DELETE_CAP   = 15000;  // deletes per run — leaves room in the free 20,000 writes a day
 
 const INDIA_STATES = [
   'Andhra Pradesh','Arunachal Pradesh','Assam','Bihar','Chhattisgarh','Goa','Gujarat','Haryana',
@@ -705,6 +706,7 @@ function stateCard(st){
     <div class="city-name">${esc(st.name)}</div>
     <div class="mini-track"><i style="width:${pct}%;background:var(--text)"></i></div>
     <div class="city-stats">${n.waiting.toLocaleString()} waiting · ${n.out.toLocaleString()} handed out · ${n.total.toLocaleString()} total · ${plural(linesOf(st.id).length, 'niche')}</div>
+    ${st.deleting ? `<div class="city-stats" style="color:var(--red);margin-top:5px">Being deleted</div>` : ''}
   </button>`;
 }
 
@@ -862,9 +864,16 @@ function paintBoardHead(){
   $('crumbState').textContent = st.name;
   $('bTitle').textContent = st.name;
   $('bUpName').textContent = st.name;
-  $('bLine').innerHTML = all.total
-    ? `${all.waiting.toLocaleString()} waiting to be handed out, across ${plural(mine.length, 'niche')}.`
-    : `Empty so far. Upload businesses to start the line.${' '}<button class="link-btn del" id="bDelState">Remove this state</button>`;
+  $('bLine').innerHTML = st.deleting
+    ? (deleting === st.id
+        ? `Deleting… <span id="bDelProg"></span>`
+        : `Being deleted, but not finished. <button class="link-btn del" id="bDelMore">Continue deleting</button>`)
+    : all.total
+      ? `${all.waiting.toLocaleString()} waiting to be handed out, across ${plural(mine.length, 'niche')}. <button class="link-btn del" id="bDelAll">Delete state…</button>`
+      : `Empty so far. Upload businesses to start the line.${' '}<button class="link-btn del" id="bDelState">Remove this state</button>`;
+  $('bUpBtn').disabled = !!st.deleting;
+  if($('bDelAll')) $('bDelAll').onclick = () => openDeleteState(st);
+  if($('bDelMore')) $('bDelMore').onclick = () => runDeleteState(st.id);
   paintNicheFilter(mine);
   const del = $('bDelState');
   if(del) del.onclick = async () => {
@@ -894,6 +903,79 @@ function paintBoardHead(){
     ${table}`;
   $('bProgress').querySelectorAll('[data-niche]').forEach(b => b.onclick = () =>
     setBoardNiche(board.niche === b.dataset.niche ? '' : b.dataset.niche));
+}
+
+/* ── deleting a state that has businesses ──
+   Typed confirmation, then: flag the state and take it off every
+   fieldworker, delete its businesses a chunk at a time (capped per run
+   to stay inside the free daily writes), then its niche lines and the
+   state itself. Leads already on the Second Leg pile are left alone. */
+let deleting = null;   // the state being deleted right now, on this page
+
+function openDeleteState(st){
+  const n = lineNums(st);
+  $('modalBox').innerHTML = `
+    <h3>Delete ${esc(st.name)}?</h3>
+    <p class="hint">This deletes every business in ${esc(st.name)}, <b>${n.total.toLocaleString()}</b> in all,
+      including any in fieldworkers’ batches and their dead leads. It also deletes its niche lines and takes
+      ${esc(st.name)} off every fieldworker. Leads already sent to the Second Leg pile stay. <b>This can’t be undone.</b></p>
+    ${n.total > DELETE_CAP ? `<p class="info warn" style="margin-bottom:12px">Firebase’s free plan allows about 20,000 writes a day, so this deletes
+      ${DELETE_CAP.toLocaleString()} at a time. Come back on later days and press “Continue deleting” to finish.</p>` : ''}
+    <div class="field"><label class="lab" for="dName">Type ${esc(st.name)} to confirm</label>
+      <input type="text" id="dName" autocomplete="off" spellcheck="false"></div>
+    <div class="panel-actions"><button class="btn ghost" id="dCancel">Cancel</button>
+      <button class="btn primary" id="dGo" style="background:var(--red)" disabled>Delete everything</button></div>`;
+  $('modal').classList.add('open');
+  $('dCancel').onclick = closeModal;
+  $('dName').oninput = () => { $('dGo').disabled = $('dName').value.trim().toLowerCase() !== st.name.toLowerCase(); };
+  $('dName').focus();
+  $('dGo').onclick = () => { closeModal(); runDeleteState(st.id); };
+}
+
+async function runDeleteState(sid){
+  if(deleting) return;
+  deleting = sid;
+  const name = stateName(sid);
+  let done = 0;
+  const prog = () => { const el = $('bDelProg'); if(el) el.textContent = `${done.toLocaleString()} businesses gone so far.`; };
+  try{
+    // 1. Close the door first, so nobody can take a batch from it meanwhile.
+    await FB.updateDoc(FB.doc(db, 'states', sid), { deleting: true, deletingSince: FB.serverTimestamp() });
+    paintBoardHead(); prog();
+    const acc = await FB.getDocs(FB.query(FB.collection(db, 'access'), FB.where('states', 'array-contains', sid)));
+    for(const d of acc.docs){
+      await FB.updateDoc(d.ref, { states: (d.data().states || []).filter(x => x !== sid), updatedAt: FB.serverTimestamp(), by: me.id });
+    }
+    // 2. Its businesses, a chunk at a time.
+    while(done < DELETE_CAP){
+      const snap = await FB.getDocs(FB.query(FB.collection(db, 'biz'), FB.where('state', '==', sid),
+        FB.limit(Math.min(WRITE_CHUNK, DELETE_CAP - done))));
+      if(snap.empty) break;
+      const wb = FB.writeBatch(db);
+      snap.docs.forEach(d => wb.delete(d.ref));
+      await wb.commit();
+      done += snap.size; prog();
+    }
+    const left = await countWhere(FB.where('state', '==', sid));
+    if(left){
+      toast(`${done.toLocaleString()} deleted from ${name}. ${left.toLocaleString()} left. Press “Continue deleting” tomorrow.`);
+    }else{
+      // 3. Its niche lines, then the state itself.
+      const ls = await FB.getDocs(FB.query(FB.collection(db, 'lines'), FB.where('state', '==', sid)));
+      const wb = FB.writeBatch(db);
+      ls.docs.forEach(d => wb.delete(d.ref));
+      wb.delete(FB.doc(db, 'states', sid));
+      await wb.commit();
+      graveTotal = null;
+      toast(`${name} is deleted.`);
+      if(view === 'state' && board && board.sid === sid){ deleting = null; location.hash = '#/'; return; }
+    }
+  }catch(e){
+    console.error(e);
+    toast(`Stopped after ${done.toLocaleString()}. Press “Continue deleting” to carry on.`);
+  }
+  deleting = null;
+  if(view === 'state' && board && board.sid === sid){ paintBoardHead(); loadCounts(); loadRows(true); }
 }
 
 function paintNicheFilter(mine){
@@ -1561,4 +1643,4 @@ window.addEventListener('fb-failed', () => {
 });
 </script>
 </body>
-</html> 
+</html>
