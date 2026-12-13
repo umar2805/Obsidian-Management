@@ -779,7 +779,7 @@ const BOARD_TABS = [['queue', 'Waiting'], ['batch', 'With fieldworkers'], ['sent
 function openState(sid){
   view = 'state';
   if(!board || board.sid !== sid){
-    board = { sid, niche:'', tab:'queue', rows:[], cursor:null, more:false, loading:false, counts:{}, term:'', found:null, uploading:false };
+    board = { sid, niche:'', real:null, old:0, tab:'queue', rows:[], cursor:null, more:false, loading:false, counts:{}, term:'', found:null, uploading:false };
   }
   renderBoardShell();
   loadCounts();
@@ -800,6 +800,7 @@ function renderBoardShell(){
         <button class="btn primary" id="bUpBtn">Upload businesses</button>
       </div>
     </div>
+    <div id="bOld"></div>
     <div class="progress-card" id="bProgress"></div>
 
     <div class="panel hidden" id="bUpload">
@@ -868,15 +869,30 @@ function paintBoardHead(){
     ? (deleting === st.id
         ? `Deleting… <span id="bDelProg"></span>`
         : `Being deleted, but not finished. <button class="link-btn del" id="bDelMore">Continue deleting</button>`)
-    : all.total
+    : (all.total || board.real)
       ? `${all.waiting.toLocaleString()} waiting to be handed out, across ${plural(mine.length, 'niche')}. <button class="link-btn del" id="bDelAll">Delete state…</button>`
-      : `Empty so far. Upload businesses to start the line.${' '}<button class="link-btn del" id="bDelState">Remove this state</button>`;
+      : board.real === null
+        ? `Checking…`
+        : `Empty so far. Upload businesses to start the line.${' '}<button class="link-btn del" id="bDelState">Remove this state</button>`;
+  $('bOld').innerHTML = board.old && !st.deleting
+    ? `<div class="panel" style="border-color:rgba(158,101,11,.4)">
+        <p class="info warn" style="margin:0"><b>${board.old.toLocaleString()} ${board.old === 1 ? 'business here was' : 'businesses here were'} uploaded with the old Ledger</b>
+        and ${board.old === 1 ? 'has' : 'have'} no niche, so fieldworkers can’t get ${board.old === 1 ? 'it' : 'them'}.
+        Delete ${board.old === 1 ? 'it' : 'them'}, then upload the state’s file again.</p>
+        <div class="panel-actions"><button class="btn ghost sm" id="bOldDel" ${deleting ? 'disabled' : ''}>Delete old businesses</button></div>
+      </div>`
+    : '';
+  if($('bOldDel')) $('bOldDel').onclick = () => deleteOldBiz(st.id);
   $('bUpBtn').disabled = !!st.deleting;
   if($('bDelAll')) $('bDelAll').onclick = () => openDeleteState(st);
   if($('bDelMore')) $('bDelMore').onclick = () => runDeleteState(st.id);
   paintNicheFilter(mine);
   const del = $('bDelState');
   if(del) del.onclick = async () => {
+    try{
+      const n = await countWhere(FB.where('state', '==', st.id));
+      if(n){ toast(`${st.name} still has ${plural(n, 'business', 'businesses')}. Use “Delete state…” instead.`); board.real = n; paintBoardHead(); return; }
+    }catch(e){ console.error(e); toast('Couldn’t check. Try again.'); return; }
     if(!confirm(`Remove ${st.name}? It has no businesses, so nothing is lost.`)) return;
     try{
       await dropFromAccess(st.id);   // take it off every fieldworker first
@@ -986,6 +1002,43 @@ async function runDeleteState(sid){
   if(view === 'state' && board && board.sid === sid){ paintBoardHead(); loadCounts(); loadRows(true); }
 }
 
+// Deletes only this state's businesses that have no niche (uploaded before niches).
+// New uploads are left alone. Goes through the state a chunk at a time.
+async function deleteOldBiz(sid){
+  if(deleting) return;
+  const name = stateName(sid), n = board.old;
+  if(!confirm(`Delete the ${plural(n, 'old business', 'old businesses')} in ${name}? This includes any of them in fieldworkers’ batches. Businesses with a niche are not touched. This can’t be undone.`)) return;
+  deleting = sid; paintBoardHead();
+  const isNew = new Set(NICHES.map(([k]) => k));
+  let done = 0, cursor = null;
+  try{
+    while(done < DELETE_CAP){
+      const parts = [FB.where('state', '==', sid)];
+      if(cursor) parts.push(FB.startAfter(cursor));
+      parts.push(FB.limit(WRITE_CHUNK));
+      const snap = await FB.getDocs(FB.query(FB.collection(db, 'biz'), ...parts));
+      if(snap.empty) break;
+      cursor = snap.docs[snap.docs.length - 1];
+      const old = snap.docs.filter(d => !isNew.has(d.data().niche));
+      if(old.length){
+        const wb = FB.writeBatch(db);
+        old.forEach(d => wb.delete(d.ref));
+        await wb.commit();
+        done += old.length;
+        toast(`Deleting… ${done.toLocaleString()} of ${n.toLocaleString()}`);
+      }
+      if(snap.size < WRITE_CHUNK) break;
+    }
+    toast(`${plural(done, 'old business', 'old businesses')} deleted from ${name}.`);
+  }catch(e){
+    console.error(e);
+    toast(`Stopped after ${done.toLocaleString()}. Press “Delete old businesses” again to carry on.`);
+  }
+  deleting = null;
+  graveTotal = null;
+  if(view === 'state' && board && board.sid === sid){ board.real = null; paintBoardHead(); loadCounts(); loadRows(true); }
+}
+
 function paintNicheFilter(mine){
   const sel = $('bNicheFilter');
   if(!sel) return;
@@ -1012,6 +1065,16 @@ async function loadCounts(){
     const vals = await Promise.all(keys.map(k => countWhere(...base, FB.where('stage', '==', k))));
     if(!board || board.sid !== sid || board.niche !== niche) return;
     keys.forEach((k, i) => board.counts[k] = vals[i]);
+    if(!niche){
+      // Every business in the state, and how many of them carry one of the 27 niches.
+      // The difference is old businesses from before niches, which fieldworkers can't get.
+      const [real, withNiche] = await Promise.all([
+        countWhere(FB.where('state', '==', sid)),
+        countWhere(FB.where('state', '==', sid), FB.where('niche', 'in', NICHES.map(([k]) => k)))
+      ]);
+      if(!board || board.sid !== sid || board.niche !== niche) return;
+      board.real = real; board.old = Math.max(0, real - withNiche);
+    }
     paintTabs();
     paintBoardHead();
   }catch(e){ console.error('counts', e); }
