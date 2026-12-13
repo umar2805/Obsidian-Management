@@ -878,8 +878,11 @@ function paintBoardHead(){
   const del = $('bDelState');
   if(del) del.onclick = async () => {
     if(!confirm(`Remove ${st.name}? It has no businesses, so nothing is lost.`)) return;
-    try{ await FB.deleteDoc(FB.doc(db, 'states', st.id)); location.hash = '#/'; }
-    catch(e){ console.error(e); toast('Couldn’t remove it.'); }
+    try{
+      await dropFromAccess(st.id);   // take it off every fieldworker first
+      await FB.deleteDoc(FB.doc(db, 'states', st.id));
+      location.hash = '#/';
+    }catch(e){ console.error(e); toast('Couldn’t remove it.'); }
   };
 
   const c = board.counts;
@@ -912,6 +915,14 @@ function paintBoardHead(){
    state itself. Leads already on the Second Leg pile are left alone. */
 let deleting = null;   // the state being deleted right now, on this page
 
+// Take a state off every fieldworker's list of allowed states.
+async function dropFromAccess(sid){
+  const acc = await FB.getDocs(FB.query(FB.collection(db, 'access'), FB.where('states', 'array-contains', sid)));
+  for(const d of acc.docs){
+    await FB.updateDoc(d.ref, { states: (d.data().states || []).filter(x => x !== sid), updatedAt: FB.serverTimestamp(), by: me.id });
+  }
+}
+
 function openDeleteState(st){
   const n = lineNums(st);
   $('modalBox').innerHTML = `
@@ -942,10 +953,7 @@ async function runDeleteState(sid){
     // 1. Close the door first, so nobody can take a batch from it meanwhile.
     await FB.updateDoc(FB.doc(db, 'states', sid), { deleting: true, deletingSince: FB.serverTimestamp() });
     paintBoardHead(); prog();
-    const acc = await FB.getDocs(FB.query(FB.collection(db, 'access'), FB.where('states', 'array-contains', sid)));
-    for(const d of acc.docs){
-      await FB.updateDoc(d.ref, { states: (d.data().states || []).filter(x => x !== sid), updatedAt: FB.serverTimestamp(), by: me.id });
-    }
+    await dropFromAccess(sid);
     // 2. Its businesses, a chunk at a time.
     while(done < DELETE_CAP){
       const snap = await FB.getDocs(FB.query(FB.collection(db, 'biz'), FB.where('state', '==', sid),
