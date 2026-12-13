@@ -155,6 +155,15 @@
   .info{font-size:12.5px;color:var(--muted);margin:8px 0 0;}
   .info b{color:var(--text);}
   .info.warn{color:var(--amber);}
+  .file-row{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:0 0 12px;}
+  .file-name{font-size:12.5px;color:var(--muted);}
+  .file-name b{color:var(--text);}
+  .map-box{background:var(--surface-2);border:1px solid var(--line);border-radius:11px;padding:14px 16px;margin:0 0 12px;}
+  .map-box p{margin:0 0 10px;font-size:12.5px;color:var(--muted);}
+  .map-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;}
+  .map-grid select{width:100%;}
+  .map-box .panel-actions{margin-top:12px;justify-content:flex-start;}
+  @media (max-width:600px){ .map-grid{grid-template-columns:1fr;} }
 
   /* ───────── toolbar + tabs ───────── */
   .toolbar{display:flex;gap:10px;align-items:center;margin-bottom:14px;flex-wrap:wrap;}
@@ -717,6 +726,12 @@ function renderBoardShell(){
         Lines without a name or a phone number are skipped. 10-digit numbers get <code>+91</code> added.
         Numbers already anywhere in the Ledger are skipped.<br>
         <code>Sharma Dhaba, 98765 43210, MG Road, Lucknow</code></p>
+      <div class="file-row">
+        <button class="btn ghost sm" id="bFileBtn">Choose CSV file</button>
+        <span class="file-name" id="bFileName">or paste your list below</span>
+        <input type="file" id="bFile" accept=".csv,text/csv,text/plain" class="hidden">
+      </div>
+      <div id="bMap"></div>
       <textarea id="bPaste" placeholder="Paste your list here…" style="min-height:170px"></textarea>
       <p class="info" id="bInfo">Nothing pasted yet.</p>
       <div class="panel-actions">
@@ -735,6 +750,8 @@ function renderBoardShell(){
   $('bUpCancel').onclick = () => $('bUpload').classList.add('hidden');
   $('bPaste').addEventListener('input', paintPasteInfo);
   $('bUpGo').onclick = doUpload;
+  $('bFileBtn').onclick = () => $('bFile').click();
+  $('bFile').onchange = onCsvFile;
   $('bExport').onclick = () => backup(board.sid);
   $('bSearch').value = board.term;
   $('bSearch').addEventListener('input', onSearch);
@@ -990,6 +1007,137 @@ async function removeQueued(id){
     toast(e.message === 'moved' ? 'A fieldworker just took that one — it’s no longer waiting.' : 'Couldn’t remove it. Try again.');
     loadRows(true);
   }
+}
+
+/* ── CSV file ──
+   The file is turned into tab-separated lines (name ⇥ phone ⇥ address) in the
+   paste box, so a file and a paste go through exactly the same checks:
+   preview, duplicate check, 5,000-a-day limit, leftovers kept for tomorrow. */
+function parseCSV(text){
+  text = text.replace(/^﻿/, '');
+  const first = text.split(/\r?\n/, 1)[0] || '';
+  const count = ch => first.split(ch).length - 1;
+  const delim = [',', ';', '\t'].sort((a, b) => count(b) - count(a))[0];
+  const rows = [];
+  let row = [], field = '', inQ = false;
+  for(let i = 0; i < text.length; i++){
+    const c = text[i];
+    if(inQ){
+      if(c === '"'){ if(text[i + 1] === '"'){ field += '"'; i++; } else inQ = false; }
+      else field += c;
+    }else if(c === '"') inQ = true;
+    else if(c === delim){ row.push(field); field = ''; }
+    else if(c === '\n' || c === '\r'){
+      if(c === '\r' && text[i + 1] === '\n') i++;
+      row.push(field); field = '';
+      if(row.some(v => v.trim())) rows.push(row);
+      row = [];
+    }else field += c;
+  }
+  row.push(field);
+  if(row.some(v => v.trim())) rows.push(row);
+  return rows.map(r => r.map(v => v.replace(/\s+/g, ' ').trim()));
+}
+
+const COL_NAME  = /name|business|restaurant|venue|shop|company|title|place|hotel|outlet/i;
+const COL_PHONE = /phone|mobile|contact|number|tel|whats ?app|cell/i;
+const COL_ADDR  = /address|location|area|locality|street|city|district|landmark|town|pin ?code|postal/i;
+const looksPhone = v => digits(v).length >= 10 && digits(v).length <= 15 && !/[a-z]{3,}/i.test(v);
+
+// Works out which column is which, from the header row if there is one,
+// otherwise from what the values look like.
+function detectColumns(rows){
+  const head = rows[0] || [];
+  const width = Math.max(...rows.slice(0, 50).map(r => r.length));
+  const sample = rows.slice(1, 51);
+  const hasHeader = !head.some(looksPhone) && head.some(h => COL_NAME.test(h) || COL_PHONE.test(h));
+  let name = -1, phone = -1, addr = [];
+  if(hasHeader){
+    phone = head.findIndex(h => COL_PHONE.test(h) && !/name/i.test(h));
+    name = head.findIndex((h, i) => i !== phone && COL_NAME.test(h) && !COL_PHONE.test(h) && !COL_ADDR.test(h));
+    addr = head.map((h, i) => i).filter(i => i !== name && i !== phone && COL_ADDR.test(head[i]));
+  }
+  const body = hasHeader ? sample : rows.slice(0, 50);
+  if(phone < 0){
+    // the column where most values look like phone numbers
+    let best = -1, bestHits = 0;
+    for(let c = 0; c < width; c++){
+      const hits = body.filter(r => looksPhone(r[c] || '')).length;
+      if(hits > bestHits){ best = c; bestHits = hits; }
+    }
+    if(bestHits >= Math.max(1, body.length * 0.5)) phone = best;
+  }
+  if(name < 0 && phone >= 0 && !hasHeader){
+    name = [...Array(width).keys()].find(c => c !== phone && body.some(r => (r[c] || '').trim())) ?? -1;
+    addr = [...Array(width).keys()].filter(c => c !== phone && c !== name);
+  }
+  return { hasHeader, name, phone, addr, width, head };
+}
+
+function csvToLines(rows, map){
+  const body = map.hasHeader ? rows.slice(1) : rows;
+  return body.map(r => {
+    const name = (r[map.name] || '').replace(/\t/g, ' ');
+    const phone = (r[map.phone] || '').replace(/\t/g, ' ');
+    const address = map.addr.map(i => r[i]).filter(Boolean).join(', ').replace(/\t/g, ' ');
+    return [name, phone, address].join('\t');
+  }).join('\n');
+}
+
+let csvRows = null;
+function onCsvFile(e){
+  const f = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if(!f) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const rows = parseCSV(String(reader.result || ''));
+    if(!rows.length){ toast('That file is empty.'); return; }
+    csvRows = rows;
+    const map = detectColumns(rows);
+    const n = map.hasHeader ? rows.length - 1 : rows.length;
+    $('bFileName').innerHTML = `<b>${esc(f.name)}</b>, ${n.toLocaleString()} row${n === 1 ? '' : 's'}`;
+    if(map.name >= 0 && map.phone >= 0) applyCsv(map);
+    else showMapper(map);
+  };
+  reader.onerror = () => toast('Couldn’t read that file.');
+  reader.readAsText(f);
+}
+
+function applyCsv(map){
+  $('bPaste').value = csvToLines(csvRows, map);
+  const label = i => map.hasHeader ? `“${map.head[i] || 'column ' + (i + 1)}”` : `column ${i + 1}`;
+  $('bMap').innerHTML = `<div class="map-box"><p>Using ${label(map.name)} for the name, ${label(map.phone)} for the phone`
+    + (map.addr.length ? `, and ${map.addr.map(label).join(' + ')} for the address` : ', no address')
+    + `. <button class="link-btn" id="bMapFix">Change columns</button></p></div>`;
+  $('bMapFix').onclick = () => showMapper(map);
+  paintPasteInfo();
+}
+
+function showMapper(map){
+  const cols = [...Array(map.width).keys()];
+  const sample = (map.hasHeader ? csvRows[1] : csvRows[0]) || [];
+  const label = i => (map.hasHeader ? (map.head[i] || `Column ${i + 1}`) : `Column ${i + 1}`)
+    + (sample[i] ? ` (e.g. ${sample[i].slice(0, 24)})` : '');
+  const opts = (sel, none) => (none ? `<option value="-1">— none —</option>` : '')
+    + cols.map(i => `<option value="${i}" ${i === sel ? 'selected' : ''}>${esc(label(i))}</option>`).join('');
+  $('bMap').innerHTML = `<div class="map-box">
+    <p>${map.name >= 0 && map.phone >= 0 ? 'Pick which column is which.' : 'I couldn’t tell which column is which. Pick them here:'}</p>
+    <div class="map-grid">
+      <div><label class="lab" for="mapName">Name</label><select id="mapName">${opts(map.name, false)}</select></div>
+      <div><label class="lab" for="mapPhone">Phone</label><select id="mapPhone">${opts(map.phone, false)}</select></div>
+      <div><label class="lab" for="mapAddr">Address</label><select id="mapAddr">${opts(map.addr[0] ?? -1, true)}</select></div>
+    </div>
+    <label class="lab" style="margin-top:10px;font-weight:500"><input type="checkbox" id="mapHead" ${map.hasHeader ? 'checked' : ''}> First row is column titles</label>
+    <div class="panel-actions"><button class="btn primary sm" id="mapGo">Use these columns</button></div>
+  </div>`;
+  $('mapGo').onclick = () => {
+    const name = +$('mapName').value, phone = +$('mapPhone').value, a = +$('mapAddr').value;
+    if(name === phone){ toast('Name and phone must be different columns.'); return; }
+    const addr = a >= 0 && a !== name && a !== phone
+      ? (map.addr.includes(a) ? map.addr.filter(i => i !== name && i !== phone) : [a]) : [];
+    applyCsv({ ...map, name, phone, addr, hasHeader: $('mapHead').checked });
+  };
 }
 
 /* ── upload ── */
