@@ -682,7 +682,7 @@ function setChrome(which, crumbHtml){
 // repaint only the parts that show those numbers, never a form being typed in.
 function refreshOnStates(){
   if(view === 'states') renderStates();
-  else if(view === 'state'){ paintBoardHead(); }
+  else if(view === 'state'){ paintBoardHead(); if(board && board.stuckWait && linesReady) checkStuck(); }
   else if(view === 'dead') paintGraveFilter();
 }
 
@@ -779,7 +779,7 @@ const BOARD_TABS = [['queue', 'Waiting'], ['batch', 'With fieldworkers'], ['sent
 function openState(sid){
   view = 'state';
   if(!board || board.sid !== sid){
-    board = { sid, niche:'', real:null, old:0, tab:'queue', rows:[], cursor:null, more:false, loading:false, counts:{}, term:'', found:null, uploading:false };
+    board = { sid, niche:'', real:null, old:0, tab:'queue', rows:[], cursor:null, more:false, loading:false, counts:{}, term:'', found:null, uploading:false, stuck:[], stuckWait:true, fixing:false };
   }
   renderBoardShell();
   loadCounts();
@@ -801,6 +801,7 @@ function renderBoardShell(){
       </div>
     </div>
     <div id="bOld"></div>
+    <div id="bStuck"></div>
     <div class="progress-card" id="bProgress"></div>
 
     <div class="panel hidden" id="bUpload">
@@ -883,6 +884,7 @@ function paintBoardHead(){
       </div>`
     : '';
   if($('bOldDel')) $('bOldDel').onclick = () => deleteOldBiz(st.id);
+  paintStuck(st);
   $('bUpBtn').disabled = !!st.deleting;
   if($('bDelAll')) $('bDelAll').onclick = () => openDeleteState(st);
   if($('bDelMore')) $('bDelMore').onclick = () => runDeleteState(st.id);
@@ -1039,6 +1041,98 @@ async function deleteOldBiz(sid){
   if(view === 'state' && board && board.sid === sid){ board.real = null; paintBoardHead(); loadCounts(); loadRows(true); }
 }
 
+/* ── stuck businesses ──
+   A business still marked "waiting" whose number is already behind its
+   line's counter can never be handed out: the counter moved on without it.
+   That only happens if someone moved a line by hand without taking the
+   businesses. This finds them and puts them back at the end of their line. */
+async function checkStuck(){
+  if(!board || !linesReady){ if(board) board.stuckWait = true; return; }
+  const sid = board.sid;
+  board.stuckWait = false;
+  try{
+    const found = [];
+    for(const l of linesOf(sid)){
+      const c = lineCount(l);
+      // quick check: more "waiting" businesses than the counter says are waiting?
+      const queued = await countWhere(FB.where('line', '==', l.id), FB.where('stage', '==', 'queue'));
+      const extra = queued - c.waiting;
+      if(extra <= 0) continue;
+      // Business ids carry their number, so the stuck ones (lowest numbers) come first.
+      const snap = await FB.getDocs(FB.query(FB.collection(db, 'biz'),
+        FB.where('line', '==', l.id), FB.where('stage', '==', 'queue'), FB.limit(extra)));
+      snap.docs.forEach(d => { const b = d.data(); if(b.n < c.next) found.push({ id: d.id, ...b }); });
+    }
+    if(!board || board.sid !== sid) return;
+    board.stuck = found;
+    const st = states.find(s => s.id === sid);
+    if(st) paintStuck(st);
+  }catch(e){ console.error('stuck check', e); }
+}
+
+function paintStuck(st){
+  const el = $('bStuck');
+  if(!el || !board) return;
+  const list = board.stuck || [];
+  if(!list.length || st.deleting){ el.innerHTML = ''; return; }
+  const kinds = [...new Set(list.map(b => nicheName(b.niche)))];
+  el.innerHTML = `<div class="panel" style="border-color:rgba(178,58,50,.4)">
+    <p class="info" style="margin:0;color:var(--red)"><b style="color:var(--red)">${plural(list.length, 'business was', 'businesses were')} skipped in the line</b>
+      (${esc(kinds.join(', '))}). The line moved past ${list.length === 1 ? 'it' : 'them'} without anyone taking ${list.length === 1 ? 'it' : 'them'},
+      so nobody can get ${list.length === 1 ? 'it' : 'them'}.</p>
+    <div class="panel-actions"><button class="btn ghost sm" id="bStuckFix" ${board.fixing ? 'disabled' : ''}>${board.fixing ? 'Putting back…' : 'Put them back at the end of the line'}</button></div>
+  </div>`;
+  $('bStuckFix').onclick = fixStuck;
+}
+
+async function fixStuck(){
+  if(!board || board.fixing || !board.stuck.length) return;
+  const sid = board.sid;
+  board.fixing = true;
+  const st = states.find(s => s.id === sid); if(st) paintStuck(st);
+  const byLine = {};
+  board.stuck.forEach(b => (byLine[b.line] = byLine[b.line] || []).push(b));
+  let done = 0;
+  try{
+    for(const [lid, list] of Object.entries(byLine)){
+      for(let i = 0; i < list.length; i += 150){
+        const chunk = list.slice(i, i + 150);
+        await FB.runTransaction(db, async tx => {
+          const lRef = FB.doc(db, 'lines', lid);
+          const l = await tx.get(lRef);
+          if(!l.exists()) throw new Error('noline');
+          const cur = await Promise.all(chunk.map(b => tx.get(FB.doc(db, 'biz', b.id))));
+          let total = l.data().total || 0;
+          const next = l.data().next || 1;
+          cur.forEach(snap => {
+            const b = snap.exists() ? snap.data() : null;
+            // check again inside the transaction: still waiting, still behind the counter
+            if(!b || b.stage !== 'queue' || b.n >= next) return;
+            total++;
+            tx.set(FB.doc(db, 'biz', bizId(lid, total)), {
+              state: b.state, niche: b.niche, line: lid, n: total,
+              name: b.name, phone: b.phone, phoneDigits: b.phoneDigits, address: b.address || '',
+              stage: 'queue', assignedTo: null, tries: 0, rounds: b.rounds || 1,
+              addedAt: FB.serverTimestamp(),
+              history: (b.history || []).concat([{ at: Date.now(), by: me.id, act: 'put back (was skipped)' }])
+            });
+            tx.delete(snap.ref);
+            done++;
+          });
+          tx.update(lRef, { total });
+        });
+      }
+    }
+    toast(`${plural(done, 'business', 'businesses')} back at the end of the line.`);
+  }catch(e){
+    console.error(e);
+    toast(`Stopped after ${done.toLocaleString()}. Press the button again for the rest.`);
+  }
+  if(!board || board.sid !== sid) return;
+  board.fixing = false; board.stuck = [];
+  loadCounts(); loadRows(true);
+}
+
 function paintNicheFilter(mine){
   const sel = $('bNicheFilter');
   if(!sel) return;
@@ -1074,6 +1168,7 @@ async function loadCounts(){
       ]);
       if(!board || board.sid !== sid || board.niche !== niche) return;
       board.real = real; board.old = Math.max(0, real - withNiche);
+      checkStuck();
     }
     paintTabs();
     paintBoardHead();
